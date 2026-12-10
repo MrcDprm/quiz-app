@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
-import { createApi } from '../lib/api.js';
+import { createApi, dailySeed } from '../lib/api.js';
 import { createCatalog } from '../lib/catalog.js';
 import { createMemoryStore } from '../lib/store.js';
 import { open } from '../lib/token.js';
-import { mulberry32 } from '../lib/random.js';
+import { mulberry32, hashString } from '../lib/random.js';
 
 const HOST = 'quiz.test';
 const KEY = randomBytes(32);
@@ -166,6 +166,55 @@ test('the daily question has no jokers', async () => {
   const daily = await call(api.daily, { lang: 'en' });
   assert.equal((await call(api.joker, { token: daily.body.token, kind: 'fifty' })).status, 400);
   assert.equal((await call(api.daily, { lang: 'de' })).status, 400);
+});
+
+test('the daily seed comes from the secret key, not only from the date', () => {
+  const keyA = Buffer.alloc(32, 1);
+  const keyB = Buffer.alloc(32, 2);
+  const date = '2026-12-10';
+  const seed = dailySeed(keyA, date);
+  assert.ok(Number.isInteger(seed) && seed >= 0 && seed <= 0xffffffff);
+  assert.equal(dailySeed(keyA, date), seed);
+  assert.notEqual(dailySeed(keyA, '2026-12-11'), seed);
+  assert.notEqual(dailySeed(keyB, date), seed);
+  // Eski yöntem: tohum herkesin hesaplayabileceği tarih özetiydi.
+  assert.notEqual(seed, hashString(`daily:${date}`));
+});
+
+// Günün sorusunu verilen anahtar ve günle başlatır; soru metni ve şık sırası döner.
+const DAILY_POOL = {
+  general: {
+    questions: Array.from({ length: 20 }, (_, i) => ({ ...question(`general:easy:${String(i + 1).padStart(3, '0')}`, `right ${i}`), difficulty: 'easy' })),
+  },
+};
+async function dailyOn(key, isoDay) {
+  const api = createApi({
+    catalog: createCatalog(async (topic) => DAILY_POOL[topic] ?? { questions: [] }, async () => ({ people: [] })),
+    getStore: () => createMemoryStore(() => 0),
+    getKey: () => key,
+    // Öğlen 12:00 İstanbul: gün sınırına yakın değil.
+    now: () => Date.parse(`${isoDay}T09:00:00Z`),
+  });
+  const { body } = await call(api.daily, { lang: 'en' });
+  assert.equal(body.date, isoDay);
+  return { prompt: body.question.prompt, options: body.question.options };
+}
+
+test('the same key gives everyone the same daily question; another key gives other questions', async () => {
+  const keyA = Buffer.alloc(32, 1);
+  const keyB = Buffer.alloc(32, 2);
+  const days = Array.from({ length: 14 }, (_, i) => `2026-12-${String(i + 1).padStart(2, '0')}`);
+  const withA = [];
+  const withB = [];
+  for (const day of days) {
+    const first = await dailyOn(keyA, day);
+    assert.deepEqual(await dailyOn(Buffer.from(keyA), day), first);
+    withA.push(first.prompt);
+    withB.push((await dailyOn(keyB, day)).prompt);
+  }
+  // Anahtarı bilmeyen, kodu ve soru bankasını kopyalasa bile aynı diziyi üretemez.
+  assert.notDeepEqual(withB, withA);
+  assert.ok(new Set(withA).size > 1);
 });
 
 test('a review round asks the saved questions again', async () => {
